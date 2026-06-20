@@ -1,5 +1,6 @@
 """Guesty token broker. 5-OAuth-tokens-per-24h limit upstream."""
 
+import logging
 import os
 import time
 from typing import Optional, Tuple
@@ -8,6 +9,8 @@ import httpx
 
 from scmaine_tokens._cache import FileCache, _resolve_cache_dir
 from scmaine_tokens.errors import ConfigurationError, RateLimitedError, TokenFetchError
+
+logger = logging.getLogger(__name__)
 
 _TOKEN_URL = "https://open-api.guesty.com/oauth2/token"
 # Refresh 30 minutes before expiry to avoid mid-request expiry.
@@ -35,6 +38,39 @@ def get_guesty_token(
     """
     cid = client_id or os.environ.get("GUESTY_CLIENT_ID")
     csec = client_secret or os.environ.get("GUESTY_CLIENT_SECRET")
+
+    import pathlib
+    from scmaine_tokens._vendor import (
+        fallback_enabled,
+        get_token_via_vendor,
+        vendor_config,
+    )
+
+    # Remote (vendor) mode. vendor_config() is None when no vendor env is set,
+    # so this block is skipped and the unchanged 0.1.0 direct path below runs
+    # byte-for-byte. When active, fetch from the hosted vendor; on vendor failure
+    # fall back to a direct mint only if fallback is enabled AND we still hold
+    # client credentials (a credential-stripped consumer fails loud instead).
+    if vendor_config() is not None:
+        if cache_path is None:
+            cache_path = _resolve_cache_dir() / "guesty.json"
+        now_ts = now() if callable(now) else (now if now is not None else time.time())
+        try:
+            return get_token_via_vendor(
+                "guesty",
+                cache_path=pathlib.Path(cache_path),
+                now_ts=now_ts,
+                http_client_factory=http_client_factory,
+            )
+        except (RateLimitedError, TokenFetchError) as exc:
+            if not (fallback_enabled() and cid and csec):
+                raise
+            logger.warning(
+                "Guesty token vendor fetch failed (%s); falling back to a "
+                "direct mint.", exc,
+            )
+
+    # --- Direct mode (unchanged from 0.1.0) ---
     if not cid or not csec:
         raise ConfigurationError(
             "GUESTY_CLIENT_ID and GUESTY_CLIENT_SECRET must be set "
@@ -44,7 +80,6 @@ def get_guesty_token(
     if cache_path is None:
         cache_path = _resolve_cache_dir() / "guesty.json"
 
-    import pathlib
     cache = FileCache(pathlib.Path(cache_path))
     now_ts = now() if callable(now) else (now if now is not None else time.time())
 

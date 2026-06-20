@@ -147,3 +147,35 @@ permissions, missing env var). Token values are NEVER printed — only
 3. Export `get_<service>_token` from `src/scmaine_tokens/__init__.py`.
 4. Add tests in `tests/test_<service>.py` following the existing pattern.
 5. Add the required env vars to this README.
+
+## Remote (vendor) mode
+
+For deployments where many independent environments (CI runners, Railway
+services, a laptop) would each mint their own token and exhaust Guesty's
+5-tokens/24h budget, the broker can fetch from a single hosted **token vendor**
+instead of minting locally. Set BOTH env vars (set neither = direct mode):
+
+| Env var | Meaning |
+|---|---|
+| `SCMAINE_TOKENS_VENDOR_URL` | Base URL of the token vendor. Must be `https://` (`http://` allowed only for `localhost`). |
+| `SCMAINE_TOKENS_VENDOR_KEY` | This consumer's bearer (`tokid_<id>.<secret>`) — per-consumer, revocable. |
+| `SCMAINE_TOKENS_VENDOR_TIMEOUT` | Optional per-request timeout in seconds (default `10`). |
+| `SCMAINE_TOKENS_VENDOR_FALLBACK` | Optional. `0`/`false`/`no`/`off` disables the fall-back to a direct local mint when the vendor is unreachable. Default ON. |
+
+When active, `get_guesty_token()` / `get_breezeway_token()` issue
+`GET {url}/token/{source}` with `Authorization: Bearer <key>` and cache the
+vendor-issued token locally (same lockable cache + 30-min refresh buffer), so a
+burst of callers collapses to one vendor request. **Backward-compatible:** with
+neither env var set the broker behaves byte-for-byte as 0.1.x — direct mint, same
+cache schema, same exceptions. Notion is unaffected (static passthrough).
+
+**Fallback is fail-closed:** a vendor failure falls back to a direct mint only if
+fallback is enabled AND this consumer still holds the upstream client credentials.
+A credential-stripped consumer (vendor as sole minter) surfaces the vendor error
+loudly instead of silently re-minting.
+
+Check vendor reachability with zero token spend:
+
+```bash
+python -m scmaine_tokens.doctor --ping-vendor   # GET <vendor>/healthz
+```

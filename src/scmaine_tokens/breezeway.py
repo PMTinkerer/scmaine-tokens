@@ -68,6 +68,37 @@ def get_breezeway_token(
     """
     cid = client_id or os.environ.get("BREEZEWAY_CLIENT_ID")
     csec = client_secret or os.environ.get("BREEZEWAY_CLIENT_SECRET")
+
+    from scmaine_tokens._vendor import (
+        fallback_enabled,
+        get_token_via_vendor,
+        vendor_config,
+    )
+
+    # Remote (vendor) mode — see guesty.py for the rationale. Inert (None) when
+    # no vendor env is set, so the direct refresh-token path below is unchanged.
+    # A vendor-issued Breezeway token carries no refresh_token (the vendor owns
+    # rotation); the local cache just holds access_token + expires_at.
+    if vendor_config() is not None:
+        if cache_path is None:
+            cache_path = _resolve_cache_dir() / "breezeway.json"
+        now_ts = now() if callable(now) else (now if now is not None else time.time())
+        try:
+            return get_token_via_vendor(
+                "breezeway",
+                cache_path=pathlib.Path(cache_path),
+                now_ts=now_ts,
+                http_client_factory=http_client_factory,
+            )
+        except (RateLimitedError, TokenFetchError) as exc:
+            if not (fallback_enabled() and cid and csec):
+                raise
+            logger.warning(
+                "Breezeway token vendor fetch failed (%s); falling back to a "
+                "direct auth.", exc,
+            )
+
+    # --- Direct mode (unchanged from 0.1.0) ---
     if not cid or not csec:
         raise ConfigurationError(
             "BREEZEWAY_CLIENT_ID and BREEZEWAY_CLIENT_SECRET must be set "

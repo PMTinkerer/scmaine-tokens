@@ -1,0 +1,189 @@
+"""Remote (vendor) mode for the token broker.
+
+When SCMAINE_TOKENS_VENDOR_URL + SCMAINE_TOKENS_VENDOR_KEY are both set, the
+broker fetches access tokens from a hosted "token vendor" over HTTPS instead of
+minting them itself. The vendor is the single workspace-wide minter, so every
+consumer reuses one upstream token and the Guesty 5/24h budget stops being
+exhausted by N independent minters.
+
+This module is INERT when neither env var is set: ``vendor_config()`` returns
+None and the per-source minters take their unchanged 0.1.0 direct path. That is
+what makes a version re-pin safe to ship without behaviour change.
+
+Network shape: ``GET {base}/token/{source}`` with ``Authorization: Bearer <key>``
+→ 200 ``{"access_token": str, "expires_at": <abs unix seconds>, "source": str}``.
+The vendor-issued token is cached locally with the SAME FileCache + flock as
+direct mode (so a thundering herd of callers collapses to one vendor GET), and
+reused until it is within the 30-minute refresh buffer.
+"""
+
+import logging
+import math
+import os
+import pathlib
+from typing import Optional, Tuple
+from urllib.parse import urlsplit
+
+import httpx
+
+from scmaine_tokens._cache import FileCache
+from scmaine_tokens.errors import ConfigurationError, RateLimitedError, TokenFetchError
+
+logger = logging.getLogger(__name__)
+
+# Mirror the per-source brokers: refresh 30 min before expiry.
+_REFRESH_BUFFER_S = 30 * 60
+_DEFAULT_TIMEOUT_S = 10.0
+
+
+def vendor_config() -> Optional[Tuple[str, str, float]]:
+    """Return ``(base_url, key, timeout_s)`` if remote mode is active, else None.
+
+    Active iff BOTH ``SCMAINE_TOKENS_VENDOR_URL`` and ``SCMAINE_TOKENS_VENDOR_KEY``
+    are set and non-empty. Exactly one set is a misconfiguration → ConfigurationError
+    (never silently half-enable). Neither set → None (direct mode, 0.1.0 behaviour).
+    """
+    url = (os.environ.get("SCMAINE_TOKENS_VENDOR_URL") or "").strip()
+    key = (os.environ.get("SCMAINE_TOKENS_VENDOR_KEY") or "").strip()
+    if not url and not key:
+        return None
+    if not url or not key:
+        raise ConfigurationError(
+            "Remote mode requires BOTH SCMAINE_TOKENS_VENDOR_URL and "
+            "SCMAINE_TOKENS_VENDOR_KEY to be set (or neither)."
+        )
+    # Fail closed on a non-TLS endpoint: the bearer and every minted token travel
+    # over this URL, so an http:// misconfig (or a CI-env downgrade) must not
+    # silently send them in cleartext. http:// is allowed only for localhost dev.
+    split = urlsplit(url)
+    if split.scheme != "https" and (split.hostname or "") not in ("localhost", "127.0.0.1", "::1"):
+        raise ConfigurationError(
+            "SCMAINE_TOKENS_VENDOR_URL must use https:// "
+            "(http:// allowed only for localhost)."
+        )
+    # Reject 0 / negative / inf / nan timeouts; fall back to the default.
+    raw = (os.environ.get("SCMAINE_TOKENS_VENDOR_TIMEOUT") or "").strip()
+    timeout = _DEFAULT_TIMEOUT_S
+    if raw:
+        try:
+            parsed = float(raw)
+        except ValueError:
+            parsed = None
+        if parsed is not None and math.isfinite(parsed) and parsed > 0:
+            timeout = parsed
+    return url, key, timeout
+
+
+def fallback_enabled() -> bool:
+    """Whether a vendor failure may fall back to a direct local mint.
+
+    Default ON. Off only when explicitly set to 0/false/no/off. A consumer whose
+    client_secret has been removed (vendor is sole minter) can also set this to 0
+    so a vendor outage fails loudly instead of attempting an impossible mint.
+    """
+    v = os.environ.get("SCMAINE_TOKENS_VENDOR_FALLBACK")
+    if v is None or v.strip() == "":
+        return True
+    return v.strip().lower() not in ("0", "false", "no", "off")
+
+
+def get_token_via_vendor(
+    source: str,
+    *,
+    cache_path,
+    now_ts: float,
+    http_client_factory=None,
+) -> str:
+    """Return an access token for ``source`` from the local cache or the vendor.
+
+    Uses the same lockable FileCache as direct mode. Caches the vendor-issued
+    token under ``origin: "vendor"`` and reuses it until within the refresh
+    buffer. Raises RateLimitedError / TokenFetchError on vendor failure (the
+    caller decides whether to fall back to a direct mint).
+    """
+    base_url, key, timeout = vendor_config()  # not None on this path
+    cache = FileCache(pathlib.Path(cache_path))
+    with cache.lock():
+        cached = cache.read()
+        if cached:
+            access_token = cached.get("access_token", "")
+            expires_at = cached.get("expires_at", 0)
+            if access_token and (expires_at - now_ts) > _REFRESH_BUFFER_S:
+                return access_token
+
+        access_token, expires_at = _http_get_token(
+            base_url, key, source, timeout, http_client_factory
+        )
+        cache.write({
+            "access_token": access_token,
+            "expires_at": expires_at,
+            "fetched_at": now_ts,
+            "source": source,
+            "origin": "vendor",
+        })
+        return access_token
+
+
+def _http_get_token(
+    base_url: str,
+    key: str,
+    source: str,
+    timeout: float,
+    http_client_factory=None,
+) -> Tuple[str, float]:
+    """GET {base}/token/{source} with bearer auth. Returns (access_token, expires_at).
+
+    All upstream bodies are redacted from exception messages (they may echo the
+    bearer or a minted token); only status + length are surfaced.
+    """
+    factory = http_client_factory or (lambda: httpx.Client(timeout=timeout))
+    url = f"{base_url.rstrip('/')}/token/{source}"
+    try:
+        with factory() as client:
+            resp = client.get(url, headers={"Authorization": f"Bearer {key}"})
+    except httpx.HTTPError as exc:
+        # Connect/DNS/timeout — the class name is safe; the message could in
+        # principle carry the URL but never the bearer/token.
+        raise TokenFetchError(
+            f"Token vendor unreachable for source={source} "
+            f"({exc.__class__.__name__})."
+        )
+
+    sc = resp.status_code
+    if sc == 429:
+        raise RateLimitedError(
+            f"Token vendor rate-limited (429) for source={source}."
+        )
+    if sc != 200:
+        raise TokenFetchError(
+            f"Token vendor fetch failed for source={source} (status={sc}). "
+            f"Response body redacted (length={len(resp.text)} chars)."
+        )
+    try:
+        data = resp.json()
+    except (ValueError, TypeError):
+        raise TokenFetchError(
+            f"Token vendor response for source={source} was not valid JSON "
+            "(body redacted)."
+        )
+    if not isinstance(data, dict):
+        raise TokenFetchError(
+            f"Token vendor response for source={source} was not a JSON object."
+        )
+    if "access_token" not in data or "expires_at" not in data:
+        raise TokenFetchError(
+            f"Token vendor response for source={source} missing "
+            f"access_token/expires_at. Keys: {sorted(data.keys())} (values redacted)."
+        )
+    if not data.get("access_token"):
+        raise TokenFetchError(
+            f"Token vendor returned an empty access_token for source={source}."
+        )
+    try:
+        expires_at = float(data["expires_at"])
+    except (TypeError, ValueError):
+        raise TokenFetchError(
+            f"Token vendor response for source={source} had a non-numeric "
+            "expires_at (value redacted)."
+        )
+    return data["access_token"], expires_at
