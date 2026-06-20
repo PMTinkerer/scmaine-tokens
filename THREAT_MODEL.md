@@ -131,3 +131,35 @@ observability platform can track refresh frequency and flag anomalies. Deferred
 until there is a concrete monitoring requirement (e.g., a dashboard watching
 for unexpected refresh spikes that might indicate a cache miss or a process
 ignoring the broker).
+
+---
+
+## Remote (vendor) mode — added surface (v0.2.0)
+
+When `SCMAINE_TOKENS_VENDOR_URL` + `SCMAINE_TOKENS_VENDOR_KEY` are set, the broker
+fetches tokens from a hosted vendor instead of minting. This adds one new
+on-the-wire credential — the per-consumer bearer — and centralizes where the
+upstream OAuth client_secrets live.
+
+**Protections in this package:**
+- **TLS enforced.** A non-`https://` vendor URL is rejected (`ConfigurationError`);
+  `http://` is permitted only for `localhost`. The bearer and the returned token
+  never travel in cleartext through a misconfiguration or a CI-env downgrade.
+- **No secret in logs/exceptions.** Vendor error paths surface only status code,
+  body length, and (for malformed bodies) key *names* — never bodies, the bearer,
+  or the minted token. `doctor` redacts the bearer and strips any `user:pass@`
+  userinfo from the printed URL.
+- **Fail-closed fallback.** A vendor failure re-mints directly only if fallback is
+  enabled AND the consumer still holds client credentials; otherwise it raises.
+  This prevents the "creds back on every consumer just in case" anti-pattern that
+  would defeat centralization.
+- **Per-consumer bearers.** Each consumer holds only its own scoped, revocable
+  bearer (`tokid_<id>.<secret>`); a leaked bearer is revoked individually and
+  grants only on-demand short-lived *tokens*, not the client_secret.
+
+**Residual risk:** the vendor host becomes a high-value target — it holds the
+client_secrets for all centralized sources. Mitigated operationally on the vendor
+side (secrets in env not on the volume, per-consumer bcrypt-hashed bearers, rate
+caps, audit log, pinned deps, TLS-only). If the vendor is compromised, rotate the
+upstream client_secrets at each provider; consumers that retained creds + fallback
+keep running on direct mint during the rebuild.

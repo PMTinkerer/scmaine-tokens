@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "scmaine-tokens"
-version = "0.1.0"
+version = "0.2.0"
 description = "Shared OAuth token broker for the SCMaine workspace (Guesty, Breezeway, Notion)."
 requires-python = ">=3.9"
 dependencies = [

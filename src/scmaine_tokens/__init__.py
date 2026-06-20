@@ -30,7 +30,7 @@ from scmaine_tokens.errors import (
 from scmaine_tokens.guesty import get_guesty_token
 from scmaine_tokens.notion import get_notion_token
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "get_guesty_token",
