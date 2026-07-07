@@ -245,8 +245,8 @@ def _check_vendor_mode():
     try:
         cfg = vendor_config()
     except ConfigurationError as exc:
-        print("  config: ERROR — half-configured (only one of URL/KEY set)")
-        issues.append(f"Vendor mode half-configured: {exc}")
+        print("  config: ERROR — invalid vendor configuration")
+        issues.append(f"Vendor mode misconfigured: {exc}")
         return False, None, issues
     if cfg is None:
         print("  mode: OFF (direct mint)")

@@ -136,22 +136,36 @@ def test_vendor_within_buffer_refetches(tmp_cache_dir, vendor_env):
     assert len(client.get_calls) == 1
 
 
-# --- (5) half-config => ConfigurationError ------------------------------------
+# --- (5) activation is KEY-driven: URL alone stays direct; KEY alone activates
+#         vendor mode at the default URL. See tests/test_vendor_default_url.py
+#         for the dedicated default-URL coverage this split introduced.
 
-def test_only_url_set_raises(tmp_cache_dir, monkeypatch):
+def test_only_url_set_stays_direct(tmp_cache_dir, monkeypatch):
+    """URL with no KEY no longer half-configures — it's simply ignored and the
+    broker stays in direct mode (KEY alone drives vendor activation)."""
     monkeypatch.setenv("SCMAINE_TOKENS_VENDOR_URL", "https://vendor.example/")
     monkeypatch.delenv("SCMAINE_TOKENS_VENDOR_KEY", raising=False)
-    with pytest.raises(ConfigurationError, match="BOTH"):
-        get_guesty_token(client_id="cid", client_secret="csec",
-                         cache_path=tmp_cache_dir / "guesty.json")
+    assert vendor_config() is None
+    client = FakeClient(post_resp=FakeResp(200, {"access_token": "direct_tok", "expires_in": 3600}))
+    out = get_guesty_token(client_id="cid", client_secret="csec",
+                           cache_path=tmp_cache_dir / "guesty.json", now=time.time(),
+                           http_client_factory=lambda: client)
+    assert out == "direct_tok"
+    assert client.get_calls == [] and len(client.post_calls) == 1
 
 
-def test_only_key_set_raises(tmp_cache_dir, monkeypatch):
+def test_only_key_set_activates_vendor_at_default_url(tmp_cache_dir, monkeypatch):
+    """KEY alone is now sufficient to activate vendor mode, routed to the
+    hardcoded production default URL — no ConfigurationError."""
     monkeypatch.delenv("SCMAINE_TOKENS_VENDOR_URL", raising=False)
     monkeypatch.setenv("SCMAINE_TOKENS_VENDOR_KEY", "tokid_x.secret")
-    with pytest.raises(ConfigurationError, match="BOTH"):
-        get_guesty_token(client_id="cid", client_secret="csec",
-                         cache_path=tmp_cache_dir / "guesty.json")
+    now = time.time()
+    factory, client = vendor_get("vend_tok", expires_at=now + 86400)
+    out = get_guesty_token(client_id="cid", client_secret="csec",
+                           cache_path=tmp_cache_dir / "guesty.json", now=now,
+                           http_client_factory=factory)
+    assert out == "vend_tok"
+    assert len(client.get_calls) == 1 and client.post_calls == []
 
 
 # --- (6) vendor 5xx + fallback ON + creds present => direct mint, warns --------

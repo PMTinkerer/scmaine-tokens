@@ -1,14 +1,21 @@
 """Remote (vendor) mode for the token broker.
 
-When SCMAINE_TOKENS_VENDOR_URL + SCMAINE_TOKENS_VENDOR_KEY are both set, the
-broker fetches access tokens from a hosted "token vendor" over HTTPS instead of
-minting them itself. The vendor is the single workspace-wide minter, so every
-consumer reuses one upstream token and the Guesty 5/24h budget stops being
-exhausted by N independent minters.
+Vendor mode is DEFAULT-ON infrastructure: activation is keyed on
+``SCMAINE_TOKENS_VENDOR_KEY`` alone. Set that one var and a consumer routes
+Guesty/Breezeway token requests through the single hosted vendor at
+``_DEFAULT_VENDOR_URL`` with no further config. ``SCMAINE_TOKENS_VENDOR_URL``
+is an optional override (env wins over the default) for localhost/staging
+testing. The broker fetches access tokens from the hosted "token vendor" over
+HTTPS instead of minting them itself, so every consumer reuses one upstream
+token and the Guesty 5/24h budget stops being exhausted by N independent
+minters.
 
-This module is INERT when neither env var is set: ``vendor_config()`` returns
-None and the per-source minters take their unchanged 0.1.0 direct path. That is
-what makes a version re-pin safe to ship without behaviour change.
+This module is INERT when ``SCMAINE_TOKENS_VENDOR_KEY`` is unset:
+``vendor_config()`` returns None and the per-source minters take the direct
+path, regardless of whether ``SCMAINE_TOKENS_VENDOR_URL`` happens to be set.
+That is the invariant that keeps the vendor service itself out of a
+self-referential loop — it runs with NEITHER var set, so it always stays
+direct even though a default URL now exists for everyone else.
 
 Network shape: ``GET {base}/token/{source}`` with ``Authorization: Bearer <key>``
 → 200 ``{"access_token": str, "expires_at": <abs unix seconds>, "source": str}``.
@@ -34,24 +41,33 @@ logger = logging.getLogger(__name__)
 # Mirror the per-source brokers: refresh 30 min before expiry.
 _REFRESH_BUFFER_S = 30 * 60
 _DEFAULT_TIMEOUT_S = 10.0
+# Mirrors guesty._RATE_LIMIT_COOLDOWN_S: default negative-cache cooldown when
+# the vendor 429s without a usable Retry-After header.
+_RATE_LIMIT_COOLDOWN_S = 3600
+# The single workspace-wide hosted vendor. A consumer that sets ONLY
+# SCMAINE_TOKENS_VENDOR_KEY routes here with zero further config. The vendor
+# service itself must never resolve to this default — it stays in direct mode
+# by setting neither SCMAINE_TOKENS_VENDOR_KEY nor _URL (see vendor_config()).
+_DEFAULT_VENDOR_URL = "https://vendor-production-47d7.up.railway.app"
 
 
 def vendor_config() -> Optional[Tuple[str, str, float]]:
     """Return ``(base_url, key, timeout_s)`` if remote mode is active, else None.
 
-    Active iff BOTH ``SCMAINE_TOKENS_VENDOR_URL`` and ``SCMAINE_TOKENS_VENDOR_KEY``
-    are set and non-empty. Exactly one set is a misconfiguration → ConfigurationError
-    (never silently half-enable). Neither set → None (direct mode, 0.1.0 behaviour).
+    Active iff ``SCMAINE_TOKENS_VENDOR_KEY`` is set and non-empty — the KEY
+    alone drives activation. ``SCMAINE_TOKENS_VENDOR_URL`` is optional: when
+    set it overrides the URL used (useful for localhost/staging); when unset,
+    ``_DEFAULT_VENDOR_URL`` (the production vendor) is used.
+
+    KEY unset → None (direct mode), regardless of whether URL happens to be
+    set — a stray SCMAINE_TOKENS_VENDOR_URL with no key is inert, not an
+    error. This is what keeps the vendor service itself (which sets neither
+    var) safely in direct mode even though a default URL now always exists.
     """
-    url = (os.environ.get("SCMAINE_TOKENS_VENDOR_URL") or "").strip()
     key = (os.environ.get("SCMAINE_TOKENS_VENDOR_KEY") or "").strip()
-    if not url and not key:
+    if not key:
         return None
-    if not url or not key:
-        raise ConfigurationError(
-            "Remote mode requires BOTH SCMAINE_TOKENS_VENDOR_URL and "
-            "SCMAINE_TOKENS_VENDOR_KEY to be set (or neither)."
-        )
+    url = (os.environ.get("SCMAINE_TOKENS_VENDOR_URL") or "").strip() or _DEFAULT_VENDOR_URL
     # Fail closed on a non-TLS endpoint: the bearer and every minted token travel
     # over this URL, so an http:// misconfig (or a CI-env downgrade) must not
     # silently send them in cleartext. http:// is allowed only for localhost dev.
@@ -111,9 +127,31 @@ def get_token_via_vendor(
             if access_token and (expires_at - now_ts) > _REFRESH_BUFFER_S:
                 return access_token
 
-        access_token, expires_at = _http_get_token(
-            base_url, key, source, timeout, http_client_factory
-        )
+        # Negative cache: a prior vendor 429 still within its cooldown skips
+        # the HTTP call entirely, so a hammering caller stops hitting the
+        # vendor (which fronts the same 5/24h-limited Guesty budget).
+        rate_limited_until = (cached or {}).get("rate_limited_until", 0) or 0
+        if now_ts < rate_limited_until:
+            remaining_s = int(rate_limited_until - now_ts)
+            raise RateLimitedError(
+                f"Token vendor fetch for source={source} is in a local "
+                f"cooldown after a prior 429 (remaining: {remaining_s}s). "
+                "No HTTP call was made."
+            )
+
+        try:
+            access_token, expires_at = _http_get_token(
+                base_url, key, source, timeout, http_client_factory
+            )
+        except RateLimitedError as exc:
+            cooldown = getattr(exc, "retry_after_s", None) or _RATE_LIMIT_COOLDOWN_S
+            negative_cache_entry = dict(cached or {})
+            negative_cache_entry.update({
+                "rate_limited_until": now_ts + cooldown,
+                "last_429_at": now_ts,
+            })
+            cache.write(negative_cache_entry)
+            raise
         cache.write({
             "access_token": access_token,
             "expires_at": expires_at,
@@ -122,6 +160,25 @@ def get_token_via_vendor(
             "origin": "vendor",
         })
         return access_token
+
+
+def _parse_retry_after(headers: Optional[dict]) -> Optional[int]:
+    """Best-effort parse of a Retry-After header (seconds form only).
+
+    Mirrors guesty._parse_retry_after. Returns None if headers are absent,
+    the key is missing, or the value isn't a plain integer (HTTP-date form
+    is not handled — callers fall back to the default cooldown).
+    """
+    if not headers:
+        return None
+    raw = headers.get("Retry-After") or headers.get("retry-after")
+    if raw is None:
+        return None
+    try:
+        seconds = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return seconds if seconds > 0 else None
 
 
 def _http_get_token(
@@ -151,9 +208,12 @@ def _http_get_token(
 
     sc = resp.status_code
     if sc == 429:
-        raise RateLimitedError(
+        retry_after_s = _parse_retry_after(getattr(resp, "headers", None))
+        err = RateLimitedError(
             f"Token vendor rate-limited (429) for source={source}."
         )
+        err.retry_after_s = retry_after_s
+        raise err
     if sc != 200:
         raise TokenFetchError(
             f"Token vendor fetch failed for source={source} (status={sc}). "

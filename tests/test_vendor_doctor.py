@@ -43,11 +43,24 @@ def test_vendor_url_userinfo_redacted(isolated, capsys):
     assert "hunter2pw" not in out  # embedded password stripped from the printed URL
 
 
-def test_half_config_reports_issue_and_exits_nonzero(isolated, capsys):
+def test_url_only_no_key_reports_direct_mode_not_error(isolated, capsys):
+    """URL-only (no KEY) no longer half-configures — KEY alone drives vendor
+    activation, so this is just direct mode, not an error state."""
     isolated.setenv("SCMAINE_TOKENS_VENDOR_URL", "https://vendor.example/")  # KEY missing
+    doctor.main([])
+    out = capsys.readouterr().out
+    assert "half-configured" not in out
+    assert "mode: OFF (direct mint)" in out
+
+
+def test_invalid_vendor_url_scheme_with_key_reports_error(isolated, capsys):
+    """A genuine misconfiguration — KEY set with a non-https/non-localhost URL —
+    still surfaces as a doctor error (the https enforcement is unchanged)."""
+    isolated.setenv("SCMAINE_TOKENS_VENDOR_URL", "http://vendor.example/")
+    isolated.setenv("SCMAINE_TOKENS_VENDOR_KEY", "tokid_x.s")
     ret = doctor.main([])
     out = capsys.readouterr().out
-    assert "half-configured" in out
+    assert "invalid vendor configuration" in out
     assert ret == 1
 
 
