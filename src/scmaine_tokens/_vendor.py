@@ -34,6 +34,9 @@ logger = logging.getLogger(__name__)
 # Mirror the per-source brokers: refresh 30 min before expiry.
 _REFRESH_BUFFER_S = 30 * 60
 _DEFAULT_TIMEOUT_S = 10.0
+# Mirrors guesty._RATE_LIMIT_COOLDOWN_S: default negative-cache cooldown when
+# the vendor 429s without a usable Retry-After header.
+_RATE_LIMIT_COOLDOWN_S = 3600
 
 
 def vendor_config() -> Optional[Tuple[str, str, float]]:
@@ -111,9 +114,31 @@ def get_token_via_vendor(
             if access_token and (expires_at - now_ts) > _REFRESH_BUFFER_S:
                 return access_token
 
-        access_token, expires_at = _http_get_token(
-            base_url, key, source, timeout, http_client_factory
-        )
+        # Negative cache: a prior vendor 429 still within its cooldown skips
+        # the HTTP call entirely, so a hammering caller stops hitting the
+        # vendor (which fronts the same 5/24h-limited Guesty budget).
+        rate_limited_until = (cached or {}).get("rate_limited_until", 0) or 0
+        if now_ts < rate_limited_until:
+            remaining_s = int(rate_limited_until - now_ts)
+            raise RateLimitedError(
+                f"Token vendor fetch for source={source} is in a local "
+                f"cooldown after a prior 429 (remaining: {remaining_s}s). "
+                "No HTTP call was made."
+            )
+
+        try:
+            access_token, expires_at = _http_get_token(
+                base_url, key, source, timeout, http_client_factory
+            )
+        except RateLimitedError as exc:
+            cooldown = getattr(exc, "retry_after_s", None) or _RATE_LIMIT_COOLDOWN_S
+            negative_cache_entry = dict(cached or {})
+            negative_cache_entry.update({
+                "rate_limited_until": now_ts + cooldown,
+                "last_429_at": now_ts,
+            })
+            cache.write(negative_cache_entry)
+            raise
         cache.write({
             "access_token": access_token,
             "expires_at": expires_at,
@@ -122,6 +147,25 @@ def get_token_via_vendor(
             "origin": "vendor",
         })
         return access_token
+
+
+def _parse_retry_after(headers: Optional[dict]) -> Optional[int]:
+    """Best-effort parse of a Retry-After header (seconds form only).
+
+    Mirrors guesty._parse_retry_after. Returns None if headers are absent,
+    the key is missing, or the value isn't a plain integer (HTTP-date form
+    is not handled — callers fall back to the default cooldown).
+    """
+    if not headers:
+        return None
+    raw = headers.get("Retry-After") or headers.get("retry-after")
+    if raw is None:
+        return None
+    try:
+        seconds = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return seconds if seconds > 0 else None
 
 
 def _http_get_token(
@@ -151,9 +195,12 @@ def _http_get_token(
 
     sc = resp.status_code
     if sc == 429:
-        raise RateLimitedError(
+        retry_after_s = _parse_retry_after(getattr(resp, "headers", None))
+        err = RateLimitedError(
             f"Token vendor rate-limited (429) for source={source}."
         )
+        err.retry_after_s = retry_after_s
+        raise err
     if sc != 200:
         raise TokenFetchError(
             f"Token vendor fetch failed for source={source} (status={sc}). "

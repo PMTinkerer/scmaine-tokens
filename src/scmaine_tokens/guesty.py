@@ -16,6 +16,10 @@ _TOKEN_URL = "https://open-api.guesty.com/oauth2/token"
 # Refresh 30 minutes before expiry to avoid mid-request expiry.
 _REFRESH_BUFFER_S = 30 * 60
 _DEFAULT_TTL_S = 24 * 3600
+# Default negative-cache cooldown after a 429 when no Retry-After header is
+# present. Guesty enforces 5 tokens/24h; a blind default of 1h keeps us from
+# hammering the endpoint while still recovering within the same day.
+_RATE_LIMIT_COOLDOWN_S = 3600
 
 
 def get_guesty_token(
@@ -91,8 +95,29 @@ def get_guesty_token(
             if access_token and (expires_at - now_ts) > _REFRESH_BUFFER_S:
                 return access_token
 
+        # Negative cache: if a prior 429 is still within its cooldown, don't
+        # even attempt the HTTP call — just re-raise so callers see the same
+        # error without burning another shot at the 5/24h budget.
+        rate_limited_until = (cached or {}).get("rate_limited_until", 0) or 0
+        if now_ts < rate_limited_until:
+            remaining_s = int(rate_limited_until - now_ts)
+            raise RateLimitedError(
+                "Guesty token minting is in a local cooldown after a prior "
+                f"429 (remaining: {remaining_s}s). No HTTP call was made."
+            )
+
         # Need a new token.
-        access_token, expires_in = _fetch_token(cid, csec, http_client_factory)
+        try:
+            access_token, expires_in = _fetch_token(cid, csec, http_client_factory)
+        except RateLimitedError as exc:
+            cooldown = getattr(exc, "retry_after_s", None) or _RATE_LIMIT_COOLDOWN_S
+            negative_cache_entry = dict(cached or {})
+            negative_cache_entry.update({
+                "rate_limited_until": now_ts + cooldown,
+                "last_429_at": now_ts,
+            })
+            cache.write(negative_cache_entry)
+            raise
         cache.write({
             "access_token": access_token,
             "expires_at": now_ts + expires_in,
@@ -100,6 +125,25 @@ def get_guesty_token(
             "client_id": cid,  # for debugging — not the secret
         })
         return access_token
+
+
+def _parse_retry_after(headers: Optional[dict]) -> Optional[int]:
+    """Best-effort parse of a Retry-After header (seconds form only).
+
+    Returns None if headers are absent, the key is missing, or the value
+    isn't a plain integer (HTTP-date form is not handled — callers fall
+    back to the default cooldown).
+    """
+    if not headers:
+        return None
+    raw = headers.get("Retry-After") or headers.get("retry-after")
+    if raw is None:
+        return None
+    try:
+        seconds = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return seconds if seconds > 0 else None
 
 
 def _fetch_token(
@@ -120,10 +164,13 @@ def _fetch_token(
             },
         )
     if resp.status_code == 429:
-        raise RateLimitedError(
+        retry_after_s = _parse_retry_after(getattr(resp, "headers", None))
+        err = RateLimitedError(
             "Guesty token rate-limited (429). All 5 tokens for the 24h "
             "window may already be in use."
         )
+        err.retry_after_s = retry_after_s
+        raise err
     if resp.status_code != 200:
         # Redact response body — error responses from token endpoints
         # occasionally echo input or partial data; never include raw text in
